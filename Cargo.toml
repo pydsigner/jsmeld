@@ -20,7 +20,7 @@ path = "src/main.rs"
 [dependencies]
 swc = "56.0.0"
 swc_atoms = "9.0.0"
-swc_common = { version = "19.0.0", features = ["tty-emitter"] }
+swc_common = { version = "19.0.0", features = ["tty-emitter", "sourcemap"] }
 swc_bundler = "44.0.0"
 swc_ecma_ast = { version = "21.0.0", features = ["serde"] }
 swc_ecma_codegen = "24.0.0"

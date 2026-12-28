@@ -14,6 +14,8 @@ class JSMeldOptions(TypedDict, total=False):
     target: str
     minify: bool
     source_map: bool
+    # Optional path to write the generated source map. Implies source_map.
+    source_map_output: str
     typescript: bool
     module: str
     strict: bool
@@ -25,7 +27,18 @@ class JSMeldOptions(TypedDict, total=False):
     style_hooks: Dict[str, List[StyleHook]]
 
 
+class JSMeldOutput(TypedDict):
+    code: str
+    source_map: Optional[str]
+
+
 def compile(entry: str, options: Optional[JSMeldOptions] = None) -> str: ...
 
 
 def bundle(entry: str, options: Optional[JSMeldOptions] = None) -> str: ...
+
+
+def compile_output(entry: str, options: Optional[JSMeldOptions] = None) -> JSMeldOutput: ...
+
+
+def bundle_output(entry: str, options: Optional[JSMeldOptions] = None) -> JSMeldOutput: ...

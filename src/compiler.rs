@@ -2,7 +2,10 @@
 
 use crate::config::JSMeldOptions;
 use crate::errors::{JSMeldError, JSMeldResult};
-use crate::util::parse_es_version;
+use crate::util::{
+    normalize_source_map, parse_es_version, source_maps_enabled, write_source_map_output,
+    JSMeldOutput,
+};
 use std::path::Path;
 use std::sync::Arc;
 use swc::config::SourceMapsConfig;
@@ -17,8 +20,15 @@ use swc_common::{SourceMap, FilePathMapping, FileName, GLOBALS, Globals};
 /// * `entry` – Path to the source file.
 /// * `options` – Compilation options.
 pub fn compile(entry: String, options: JSMeldOptions) -> JSMeldResult<String> {
+    Ok(compile_output(entry, options)?.code)
+}
+
+/// Compile a JavaScript/TypeScript file and return code plus an optional source map.
+pub fn compile_output(entry: String, options: JSMeldOptions) -> JSMeldResult<JSMeldOutput> {
     let compiler = Compiler::new(options);
-    compiler.compile_file(entry)
+    let output = compiler.compile_file_output(&entry)?;
+    write_source_map_output(&compiler.options, &output)?;
+    Ok(output)
 }
 
 /// JavaScript/TypeScript compiler
@@ -75,6 +85,15 @@ impl Compiler {
         source: &str,
         filename: &str,
     ) -> JSMeldResult<String> {
+        Ok(self.compile_output(source, filename)?.code)
+    }
+
+    /// Compile JavaScript/TypeScript code and return code plus an optional source map.
+    pub fn compile_output(
+        &self,
+        source: &str,
+        filename: &str,
+    ) -> JSMeldResult<JSMeldOutput> {
         GLOBALS.set(&self.globals, || {
             self.compile_internal(source, filename)
         })
@@ -84,15 +103,16 @@ impl Compiler {
         &self,
         source: &str,
         filename: &str,
-    ) -> JSMeldResult<String> {
+    ) -> JSMeldResult<JSMeldOutput> {
         let fm = self.swc.cm.new_source_file(
             FileName::Real(filename.into()).into(),
             source.to_string(),
         );
 
+        let emit_source_map = source_maps_enabled(&self.options);
         let mut config = Config {
             minify: self.options.minify.into(),
-            source_maps: Some(SourceMapsConfig::Bool(self.options.source_map)),
+            source_maps: Some(SourceMapsConfig::Bool(emit_source_map)),
             ..Default::default()
         };
         config.jsc.target = Some(parse_es_version(self.options.target.clone())?);
@@ -106,7 +126,18 @@ impl Compiler {
             self.swc.process_js_file(fm, handler, &opts)
         }).map_err(|err| JSMeldError::from(err.diagnostics()))?;
 
-        Ok(output.code)
+        let source_map = match output.map {
+            Some(map) => {
+                let base_dir = Path::new(filename).parent();
+                Some(normalize_source_map(map, base_dir)?)
+            }
+            None => None,
+        };
+
+        Ok(JSMeldOutput {
+            code: output.code,
+            source_map,
+        })
     }
 
 
@@ -123,6 +154,14 @@ impl Compiler {
         &self,
         file_path: P,
     ) -> JSMeldResult<String> {
+        Ok(self.compile_file_output(file_path)?.code)
+    }
+
+    /// Compile a file from disk and return code plus an optional source map.
+    pub fn compile_file_output<P: AsRef<Path>>(
+        &self,
+        file_path: P,
+    ) -> JSMeldResult<JSMeldOutput> {
         let path = file_path.as_ref();
         let source = std::fs::read_to_string(path)
             .map_err(|e| JSMeldError::IOError(e))?;
@@ -131,7 +170,7 @@ impl Compiler {
             .to_str()
             .unwrap_or("unknown.js");
 
-        self.compile(&source, filename)
+        self.compile_output(&source, filename)
     }
 
     /// Transform code with specific transforms
@@ -154,7 +193,7 @@ impl Compiler {
         GLOBALS.set(&self.globals, || {
             // For now, just compile with default options
             // TODO: Apply specific transforms based on the transforms list
-            self.compile_internal(source, filename)
+            Ok(self.compile_internal(source, filename)?.code)
         })
     }
 }
@@ -192,5 +231,51 @@ mod tests {
             "test.ts",
         );
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_compile_minify_source_map() {
+        let compiler = Compiler::new(JSMeldOptions {
+            minify: true,
+            source_map: true,
+            ..Default::default()
+        });
+        let source = "const hello = 1;\nconsole.log(hello);\n";
+        let output = compiler
+            .compile_output(source, "test.js")
+            .expect("minified compile should succeed");
+
+        assert!(!output.code.contains('\n') || output.code.lines().count() <= 2);
+        let map = output.source_map.expect("source map should be produced");
+        let parsed: serde_json::Value = serde_json::from_str(&map).expect("map json");
+        let sources = parsed["sources"].as_array().expect("sources array");
+        assert!(
+            sources.iter().any(|s| s.as_str().unwrap_or("").ends_with("test.js")),
+            "source map should list the original file, got {sources:?}"
+        );
+        assert!(parsed["mappings"].as_str().unwrap_or("").len() > 0);
+    }
+
+    #[test]
+    fn test_compile_file_source_map_uses_real_path() {
+        let compiler = Compiler::new(JSMeldOptions {
+            minify: true,
+            source_map: true,
+            ..Default::default()
+        });
+        let output = compiler
+            .compile_file_output("examples/other.js")
+            .expect("file compile should succeed");
+        let map = output.source_map.expect("source map should be produced");
+        let parsed: serde_json::Value = serde_json::from_str(&map).expect("map json");
+        let sources = parsed["sources"].as_array().expect("sources array");
+        let expected = std::fs::canonicalize("examples/other.js")
+            .expect("example file should exist")
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            sources.iter().any(|s| s.as_str() == Some(expected.as_str())),
+            "source map should list the canonical input path, got {sources:?}"
+        );
     }
 }

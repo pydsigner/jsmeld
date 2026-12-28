@@ -45,6 +45,7 @@ A single unified options struct used by both compilation and bundling.
 | `target` | `String` | `"es6"` |
 | `minify` | `bool` | `false` |
 | `source_map` | `bool` | `true` |
+| `source_map_output` | `Option<String>` | `None` |
 | `typescript` | `bool` | `true` |
 | `module` | `String` | `"esm"` |
 | `strict` | `bool` | `true` |
@@ -180,6 +181,8 @@ Options:
     -c, --compile                      Only compile the input file
             --target <TARGET>              [default: es6]
     -m, --minify                       Enable minification of output
+            --source-map                   Write a source map next to the output file (`<output>.map`)
+            --source-map-output <PATH>     Path to write the generated source map. Implies --source-map
             --extract-styles               Extract bundled styles into a separate CSS file, defaulting to <output>.css
             --style-output <STYLE_OUTPUT>  Path to write extracted bundled styles. Implies --extract-styles
     -h, --help                         Print help
@@ -247,6 +250,15 @@ output: str = jsmeld.bundle("src/index.js", {
     "target": "es2020",
     "externals": ["react"],
 })
+
+# Bundle with minification and a source map. `source_map` lists every original
+# file that contributed to the output, which Anchovy steps can use for custody.
+result = jsmeld.bundle_output("src/index.js", {
+    "minify": True,
+    "source_map": True,
+})
+code: str = result["code"]
+source_map: str | None = result["source_map"]
 ```
 
 ### Style hooks from Python

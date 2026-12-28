@@ -1,7 +1,10 @@
 use crate::bundle;
+use crate::bundle_output;
 use crate::compile;
+use crate::compile_output;
 use crate::config::{JSMeldOptions, StyleTransformHook};
 use crate::errors::{JSMeldError, JSMeldResult};
+use crate::util::JSMeldOutput;
 use pyo3::exceptions::{PyException, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict};
@@ -90,6 +93,7 @@ fn parse_options(dict: &Bound<'_, PyDict>) -> JSMeldResult<JSMeldOptions> {
             "target" => opts.target = extract_opt(dict, "target")?.unwrap(),
             "minify" => opts.minify = extract_opt(dict, "minify")?.unwrap(),
             "source_map" => opts.source_map = extract_opt(dict, "source_map")?.unwrap(),
+            "source_map_output" => opts.source_map_output = extract_opt(dict, "source_map_output")?,
             "typescript" => opts.typescript = extract_opt(dict, "typescript")?.unwrap(),
             "module" => opts.module = extract_opt(dict, "module")?.unwrap(),
             "strict" => opts.strict = extract_opt(dict, "strict")?.unwrap(),
@@ -115,32 +119,62 @@ fn parse_options(dict: &Bound<'_, PyDict>) -> JSMeldResult<JSMeldOptions> {
     Ok(opts)
 }
 
+fn options_from_py(options: Option<Bound<'_, PyDict>>) -> PyResult<JSMeldOptions> {
+    match options {
+        Some(ref dict) => Ok(parse_options(dict)?),
+        None => Ok(JSMeldOptions::default()),
+    }
+}
+
+fn output_to_py(py: Python<'_>, output: JSMeldOutput) -> PyResult<Py<PyDict>> {
+    let dict = PyDict::new(py);
+    dict.set_item("code", output.code)?;
+    dict.set_item("source_map", output.source_map)?;
+    Ok(dict.unbind())
+}
+
 #[pyfunction(name = "compile")]
 #[pyo3(signature = (entry, options=None))]
 pub fn py_compile(entry: String, options: Option<Bound<'_, PyDict>>) -> PyResult<String> {
-    let opts = match options {
-        Some(ref dict) => parse_options(dict)?,
-        None => JSMeldOptions::default(),
-    };
-    Ok(compile(entry, opts)?)
+    Ok(compile(entry, options_from_py(options)?)?)
 }
 
 #[pyfunction(name = "bundle")]
 #[pyo3(signature = (entry, options=None))]
 pub fn py_bundle(entry: String, options: Option<Bound<'_, PyDict>>) -> PyResult<String> {
-    let bundle_options = match options {
-        Some(ref dict) => parse_options(dict)?,
-        None => JSMeldOptions::default(),
-    };
-    Ok(bundle(entry, bundle_options)?)
+    Ok(bundle(entry, options_from_py(options)?)?)
+}
+
+#[pyfunction(name = "compile_output")]
+#[pyo3(signature = (entry, options=None))]
+pub fn py_compile_output(
+    py: Python<'_>,
+    entry: String,
+    options: Option<Bound<'_, PyDict>>,
+) -> PyResult<Py<PyDict>> {
+    output_to_py(py, compile_output(entry, options_from_py(options)?)?)
+}
+
+#[pyfunction(name = "bundle_output")]
+#[pyo3(signature = (entry, options=None))]
+pub fn py_bundle_output(
+    py: Python<'_>,
+    entry: String,
+    options: Option<Bound<'_, PyDict>>,
+) -> PyResult<Py<PyDict>> {
+    output_to_py(py, bundle_output(entry, options_from_py(options)?)?)
 }
 
 #[pymodule]
 mod jsmeld {
     #[pymodule_export(name = "bundle")]
     use super::py_bundle;
+    #[pymodule_export(name = "bundle_output")]
+    use super::py_bundle_output;
     #[pymodule_export(name = "compile")]
     use super::py_compile;
+    #[pymodule_export(name = "compile_output")]
+    use super::py_compile_output;
     #[pymodule_export(name = "JSMeldError")]
     use super::PyJSMeldError;
 }

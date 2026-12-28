@@ -3,13 +3,16 @@
 use crate::compiler::Compiler;
 use crate::config::{JSMeldOptions, StyleTransformHook};
 use crate::errors::{JSMeldError, JSMeldResult};
-use crate::util::parse_es_version;
+use crate::util::{
+    merge_source_map_sources, parse_es_version, serialize_source_map, source_maps_enabled,
+    write_source_map_output, JSMeldOutput,
+};
 use anyhow::Context;
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 use swc_bundler::{Bundler as SwcBundler, Config as BundlerConfig, Hook, Load, ModuleData};
-use swc_common::{FileName, FilePathMapping, Globals, SourceMap, GLOBALS};
+use swc_common::{BytePos, FileName, FilePathMapping, Globals, LineCol, SourceMap, GLOBALS};
 use swc_ecma_codegen::{text_writer::JsWriter, Emitter};
 use swc_ecma_loader::resolvers::{lru::CachingResolver, node::NodeModulesResolver};
 use swc_ecma_loader::TargetEnv;
@@ -34,9 +37,16 @@ pub struct Loader {
     pub compiler: Compiler,
     pub style_hooks: HashMap<String, Vec<StyleTransformHook>>,
     pub extracted_styles: Option<Arc<Mutex<Vec<String>>>>,
+    pub loaded_files: Arc<Mutex<Vec<PathBuf>>>,
 }
 
 impl Loader {
+    fn record_loaded_file(&self, path: &Path) {
+        if let Ok(mut loaded) = self.loaded_files.lock() {
+            loaded.push(path.to_path_buf());
+        }
+    }
+
     fn is_style_file(path: &Path) -> bool {
         static STYLE_EXTS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
             HashSet::from(["css", "less", "sass", "scss", "styl"])
@@ -94,6 +104,7 @@ impl Load for Loader {
     fn load(&self, f: &FileName) -> Result<ModuleData, anyhow::Error> {
         let fm = match f {
             FileName::Real(path) if Self::is_style_file(path.as_path()) => {
+                self.record_loaded_file(path);
                 let style_source = std::fs::read_to_string(path)
                     .with_context(|| format!("Failed to read style file: {}", path.display()))?;
                 let transformed = Self::apply_style_hooks_for_extension(
@@ -117,6 +128,7 @@ impl Load for Loader {
                 self.compiler.cm().new_source_file(f.clone().into(), module_source)
             }
             FileName::Real(path) => {
+                self.record_loaded_file(path);
                 let source = std::fs::read_to_string(path)
                     .with_context(|| format!("Failed to read file: {}", path.display()))?;
                 let filename = path.to_str().unwrap_or("unknown.js");
@@ -151,8 +163,15 @@ impl Load for Loader {
 /// * `entry` – Path to the entry file.
 /// * `options` – Bundling options.
 pub fn bundle(entry: String, options: JSMeldOptions) -> JSMeldResult<String> {
+    Ok(bundle_output(entry, options)?.code)
+}
+
+/// Bundle a JavaScript/TypeScript entry point and return code plus an optional source map.
+pub fn bundle_output(entry: String, options: JSMeldOptions) -> JSMeldResult<JSMeldOutput> {
     let bundler = Bundler::new(options);
-    bundler.bundle(entry)
+    let output = bundler.bundle_output(entry)?;
+    write_source_map_output(bundler.options(), &output)?;
+    Ok(output)
 }
 
 /// Module bundler for JavaScript/TypeScript
@@ -167,7 +186,12 @@ impl Bundler {
     pub fn new(options: JSMeldOptions) -> Self {
         let cm = Arc::new(SourceMap::new(FilePathMapping::empty()));
         let globals = Arc::new(Globals::new());
-        let compiler = Compiler::with_source_map(options.clone(), cm, globals.clone());
+        // Per-file compilation only needs to produce bundleable JavaScript.
+        // Source maps are generated from the final bundled emit instead.
+        let mut compile_options = options.clone();
+        compile_options.source_map = false;
+        compile_options.source_map_output = None;
+        let compiler = Compiler::with_source_map(compile_options, cm, globals.clone());
         Bundler {
             options,
             compiler,
@@ -193,6 +217,14 @@ impl Bundler {
         &self,
         entry_point: P,
     ) -> JSMeldResult<String> {
+        Ok(self.bundle_output(entry_point)?.code)
+    }
+
+    /// Bundle JavaScript/TypeScript files and return code plus an optional source map.
+    pub fn bundle_output<P: AsRef<Path>>(
+        &self,
+        entry_point: P,
+    ) -> JSMeldResult<JSMeldOutput> {
         let entry = entry_point.as_ref();
 
         GLOBALS.set(&self.globals, || {
@@ -200,7 +232,7 @@ impl Bundler {
         })
     }
 
-    fn bundle_internal(&self, entry: &Path) -> JSMeldResult<String> {
+    fn bundle_internal(&self, entry: &Path) -> JSMeldResult<JSMeldOutput> {
         // Setup resolver with node module resolution
         let resolver = CachingResolver::new(
             40,
@@ -211,11 +243,13 @@ impl Bundler {
             Some(_) => Some(Arc::new(Mutex::new(Vec::<String>::new()))),
             None => None,
         };
+        let loaded_files = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
 
         let loader = Loader {
             compiler: self.compiler.clone(),
             style_hooks: self.options.style_hooks.clone(),
             extracted_styles: extracted_styles.clone(),
+            loaded_files: loaded_files.clone(),
         };
 
         // Convert externals from String to Atom
@@ -273,20 +307,42 @@ impl Bundler {
 
         // Generate code from the bundle
         let mut output_buf = vec![];
+        let mut src_map_buf: Vec<(BytePos, LineCol)> = vec![];
+        let emit_source_map = source_maps_enabled(&self.options);
         let module = bundled.module;
         {
             let mut emitter = Emitter {
                 cfg: swc_ecma_codegen::Config::default()
                     .with_minify(self.options.minify)
                     .with_target(parse_es_version(self.options.target.clone())?),
-                cm: <Arc<SourceMap> as Into<Arc<SourceMap>>>::into(cm.clone()),
+                cm: cm.clone(),
                 comments: None,
-                wr: JsWriter::new(cm.clone().into(), "\n", &mut output_buf, None),
+                wr: JsWriter::new(
+                    cm.clone(),
+                    "\n",
+                    &mut output_buf,
+                    if emit_source_map {
+                        Some(&mut src_map_buf)
+                    } else {
+                        None
+                    },
+                ),
             };
 
             emitter.emit_module(&module)
                 .map_err(|e| JSMeldError::BundlingError(format!("Code generation failed: {:#?}", e)))?;
         }
+
+        let source_map = if emit_source_map {
+            let map = serialize_source_map(&cm, &src_map_buf)?;
+            let loaded = loaded_files
+                .lock()
+                .map(|guard| guard.clone())
+                .unwrap_or_default();
+            Some(merge_source_map_sources(map, &loaded)?)
+        } else {
+            None
+        };
 
         if let Some(style_output) = &self.options.style_output {
             let css = extracted_styles
@@ -306,8 +362,10 @@ impl Bundler {
             std::fs::write(css_path, css).map_err(JSMeldError::IOError)?;
         }
 
-        String::from_utf8(output_buf)
-            .map_err(|e| JSMeldError::BundlingError(format!("Invalid UTF-8 in output: {:#?}", e)))
+        let code = String::from_utf8(output_buf)
+            .map_err(|e| JSMeldError::BundlingError(format!("Invalid UTF-8 in output: {:#?}", e)))?;
+
+        Ok(JSMeldOutput { code, source_map })
     }
 
     /// Add an external dependency (won't be bundled)
@@ -375,6 +433,69 @@ mod tests {
         let mut bundler = Bundler::new(JSMeldOptions::default());
         bundler.add_external("react".to_string());
         assert_eq!(bundler.options().externals.len(), 1);
+    }
+
+    #[test]
+    fn test_bundle_minify_source_map_lists_inputs() {
+        let bundler = Bundler::new(JSMeldOptions {
+            minify: true,
+            source_map: true,
+            ..Default::default()
+        });
+        let output = bundler
+            .bundle_output("examples/index.js")
+            .expect("minified bundle should succeed");
+
+        assert!(!output.code.is_empty());
+        let map = output.source_map.expect("source map should be produced");
+        let parsed: serde_json::Value = serde_json::from_str(&map).expect("map json");
+        let sources: Vec<String> = parsed["sources"]
+            .as_array()
+            .expect("sources array")
+            .iter()
+            .filter_map(|s| s.as_str().map(str::to_string))
+            .collect();
+
+        assert!(
+            sources.iter().any(|s| s.ends_with("examples/index.js")),
+            "source map should list the entry file, got {sources:?}"
+        );
+        assert!(
+            sources.iter().any(|s| s.ends_with("examples/other.js")),
+            "source map should list imported modules for custody, got {sources:?}"
+        );
+        assert!(
+            sources.iter().any(|s| s.ends_with("examples/index.css")),
+            "source map should list imported styles for custody, got {sources:?}"
+        );
+        assert!(parsed["mappings"].as_str().unwrap_or("").len() > 0);
+    }
+
+    #[test]
+    fn test_bundle_extract_css_source_map_lists_styles() {
+        let css_path = std::env::temp_dir().join("jsmeld-extract-custody.css");
+        let bundler = Bundler::new(JSMeldOptions {
+            minify: true,
+            source_map: true,
+            style_output: Some(css_path.to_string_lossy().into_owned()),
+            ..Default::default()
+        });
+        let output = bundler
+            .bundle_output("examples/index.js")
+            .expect("extracted bundle should succeed");
+        let map = output.source_map.expect("source map should be produced");
+        let parsed: serde_json::Value = serde_json::from_str(&map).expect("map json");
+        let sources: Vec<String> = parsed["sources"]
+            .as_array()
+            .expect("sources array")
+            .iter()
+            .filter_map(|s| s.as_str().map(str::to_string))
+            .collect();
+        assert!(
+            sources.iter().any(|s| s.ends_with("examples/index.css")),
+            "extracted CSS inputs must remain in the source map for custody, got {sources:?}"
+        );
+        let _ = std::fs::remove_file(css_path);
     }
 
     #[test]

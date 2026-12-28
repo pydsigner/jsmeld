@@ -21,6 +21,12 @@ pub enum JSMeldError {
     ConfigError(String),
 }
 
+impl From<serde_json::Error> for JSMeldError {
+    fn from(err: serde_json::Error) -> Self {
+        JSMeldError::CompilationError(format!("Source map error: {err}"))
+    }
+}
+
 impl From<&[swc_common::errors::Diagnostic]> for JSMeldError {
     fn from(diag: &[swc_common::errors::Diagnostic]) -> Self {
         // Convert the SWC error to our error type

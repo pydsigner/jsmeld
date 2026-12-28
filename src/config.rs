@@ -26,6 +26,10 @@ pub struct JSMeldOptions {
     #[serde(default)]
     pub source_map: bool,
 
+    /// Optional path to write a generated source map. Implies `source_map`.
+    #[serde(default)]
+    pub source_map_output: Option<String>,
+
     // ── Compilation ──────────────────────────────────────────────────
 
     /// Enable TypeScript support
@@ -68,6 +72,7 @@ impl Default for JSMeldOptions {
             target: "es6".to_string(),
             minify: false,
             source_map: true,
+            source_map_output: None,
             typescript: true,
             module: "esm".to_string(),
             strict: true,
@@ -85,6 +90,7 @@ impl std::fmt::Debug for JSMeldOptions {
             .field("target", &self.target)
             .field("minify", &self.minify)
             .field("source_map", &self.source_map)
+            .field("source_map_output", &self.source_map_output)
             .field("typescript", &self.typescript)
             .field("module", &self.module)
             .field("strict", &self.strict)

@@ -16,7 +16,8 @@ pub mod util;
 #[cfg(feature = "extension-module")]
 pub mod pybindings;
 
-pub use compiler::{compile, Compiler};
-pub use bundler::{bundle, Bundler};
+pub use compiler::{compile, compile_output, Compiler};
+pub use bundler::{bundle, bundle_output, Bundler};
 pub use config::JSMeldOptions;
 pub use errors::{JSMeldError, JSMeldResult};
+pub use util::JSMeldOutput;

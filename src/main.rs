@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use clap::Parser;
 
-use jsmeld::{bundle, compile, JSMeldOptions};
+use jsmeld::{bundle_output, compile_output, JSMeldOptions};
 
 /// Simple CLI for jsmeld: bundle or compile an input file to an output path
 #[derive(Parser, Debug)]
@@ -27,6 +27,14 @@ struct Cli {
     /// Enable minification of output
     #[arg(short, long)]
     minify: bool,
+
+    /// Write a source map next to the output file (`<output>.map`)
+    #[arg(long)]
+    source_map: bool,
+
+    /// Path to write the generated source map. Implies --source-map.
+    #[arg(long)]
+    source_map_output: Option<PathBuf>,
 
     /// Extract bundled styles into a separate CSS file, defaulting to <output>.css.
     #[arg(long)]
@@ -55,11 +63,16 @@ fn main() -> anyhow::Result<()> {
             None
         };
 
-        let bundled = bundle(
+        let source_map_output = source_map_output_path(&cli);
+        let bundled = bundle_output(
             entry.clone(),
             JSMeldOptions {
                 target: cli.target.clone(),
                 minify: cli.minify,
+                source_map: source_map_output.is_some(),
+                source_map_output: source_map_output
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned()),
                 style_output,
                 ..Default::default()
             },
@@ -71,16 +84,24 @@ fn main() -> anyhow::Result<()> {
             }
         }
 
-        std::fs::write(&cli.output, bundled)?;
+        std::fs::write(&cli.output, bundled.code)?;
         tracing::info!("Wrote bundle to {}", cli.output.display());
+        if let Some(map_path) = source_map_output {
+            tracing::info!("Wrote source map to {}", map_path.display());
+        }
     }
     else {
         tracing::info!("Compiling {} to {}", entry, cli.output.display());
-        let compiled = compile(
+        let source_map_output = source_map_output_path(&cli);
+        let compiled = compile_output(
             entry.clone(),
             JSMeldOptions {
                 target: cli.target.clone(),
                 minify: cli.minify,
+                source_map: source_map_output.is_some(),
+                source_map_output: source_map_output
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned()),
                 ..Default::default()
             },
         )?;
@@ -91,8 +112,21 @@ fn main() -> anyhow::Result<()> {
             }
         }
 
-        std::fs::write(&cli.output, compiled)?;
+        std::fs::write(&cli.output, compiled.code)?;
         tracing::info!("Wrote compiled output to {}", cli.output.display());
+        if let Some(map_path) = source_map_output {
+            tracing::info!("Wrote source map to {}", map_path.display());
+        }
     }
     Ok(())
+}
+
+fn source_map_output_path(cli: &Cli) -> Option<PathBuf> {
+    if let Some(path) = &cli.source_map_output {
+        Some(path.clone())
+    } else if cli.source_map {
+        Some(PathBuf::from(format!("{}.map", cli.output.display())))
+    } else {
+        None
+    }
 }
